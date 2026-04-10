@@ -103,6 +103,12 @@ class SmolVLAConfig(PreTrainedConfig):
     min_period: float = 4e-3  # sensitivity range for the timestep used in sine-cosine positional encoding
     max_period: float = 4.0
 
+    # Drifting loss configuration
+    use_drifting_loss: bool = False  # When True, use single-step drifting loss instead of flow matching
+    drifting_gen_per_label: int = 8  # Number of generated samples per observation for drifting loss
+    drifting_temperatures: list = field(default_factory=lambda: [0.02, 0.05, 0.2])  # Temperature params for drift_loss
+    drifting_per_timestep_loss: bool = True  # Compute drift loss independently per action horizon timestep
+
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
 

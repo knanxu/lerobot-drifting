@@ -71,6 +71,86 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 from lerobot.utils.device_utils import get_safe_dtype
 
 
+# ---- Drifting loss utilities (ported from Isaac-GR00T-drifting-loss) ----
+
+def _cdist(x, y, eps=1e-8):
+    """Pairwise L2 distance: [B, N, D] x [B, M, D] -> [B, N, M]."""
+    xydot = torch.einsum("bnd,bmd->bnm", x, y)
+    xnorms = torch.einsum("bnd,bnd->bn", x, x)
+    ynorms = torch.einsum("bmd,bmd->bm", y, y)
+    sq_dist = xnorms[:, :, None] + ynorms[:, None, :] - 2 * xydot
+    return torch.sqrt(torch.clamp(sq_dist, min=eps))
+
+
+def drift_loss(gen, fixed_pos, fixed_neg=None, weight_gen=None, weight_pos=None,
+               weight_neg=None, R_list=(0.02, 0.05, 0.2)):
+    """Drifting loss: kernel-based distribution matching loss.
+
+    Args:
+        gen: [B, C_g, S] generated samples
+        fixed_pos: [B, C_p, S] positive (real) samples
+        fixed_neg: [B, C_n, S] negative samples (optional)
+        weight_gen: [B, C_g] (optional, default 1)
+        weight_pos: [B, C_p] (optional, default 1)
+        weight_neg: [B, C_n] (optional, default 1)
+        R_list: tuple of temperature values
+    Returns:
+        loss: [B], info: dict
+    """
+    B, C_g, S = gen.shape
+    C_p = fixed_pos.shape[1]
+
+    if fixed_neg is None:
+        fixed_neg = gen.new_zeros(B, 0, S)
+    C_n = fixed_neg.shape[1]
+
+    if weight_gen is None:
+        weight_gen = gen.new_ones(B, C_g)
+    if weight_pos is None:
+        weight_pos = gen.new_ones(B, C_p)
+    if weight_neg is None:
+        weight_neg = gen.new_ones(B, C_n)
+
+    gen = gen.float()
+    fixed_pos = fixed_pos.float()
+    fixed_neg = fixed_neg.float()
+    weight_gen = weight_gen.float()
+    weight_pos = weight_pos.float()
+    weight_neg = weight_neg.float()
+
+    old_gen = gen.detach()
+    targets = torch.cat([old_gen, fixed_pos, fixed_neg], dim=1)
+    weights_targets = torch.cat([weight_gen, weight_pos, -weight_neg], dim=1)
+
+    scale = _cdist(targets, targets).mean(dim=(1, 2), keepdim=True).detach().clamp(min=1e-6)
+
+    info = {"scale": scale.squeeze()}
+    total_loss = gen.new_zeros(B)
+
+    for R in R_list:
+        d_gen_target = _cdist(gen, targets) / scale
+        d_target_target = _cdist(targets, targets) / scale
+
+        K_gen_target = torch.exp(-d_gen_target / R)
+        K_target_target = torch.exp(-d_target_target / R)
+
+        score_gen = (K_gen_target * weights_targets[:, None, :]).sum(dim=2)
+        score_target = (K_target_target * weights_targets[:, None, :]).sum(dim=2)
+
+        w_gen = weight_gen
+        w_target = weights_targets
+
+        gen_term = (score_gen * w_gen).sum(dim=1) / (w_gen.sum(dim=1) + 1e-8)
+        target_term = (score_target * w_target).sum(dim=1) / (w_target.abs().sum(dim=1) + 1e-8)
+
+        loss_R = -(gen_term - target_term)
+        info[f"loss_{R}"] = loss_R.detach()
+        total_loss = total_loss + loss_R
+
+    total_loss = total_loss / len(R_list)
+    return total_loss, info
+
+
 class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
@@ -377,6 +457,17 @@ class SmolVLAPolicy(PreTrainedPolicy):
         actions_is_pad = batch.get("action_is_pad")
         loss_dict = {}
         losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
+
+        if self.config.use_drifting_loss:
+            # Drifting forward returns a scalar loss directly
+            loss = losses
+            loss_dict["loss"] = loss.item()
+            if reduction == "none":
+                # For RA-BC compatibility, expand to per-sample
+                per_sample_loss = loss.expand(actions.shape[0])
+                return per_sample_loss, loss_dict
+            return loss, loss_dict
+
         original_action_dim = self.config.action_feature.shape[0]
         losses = losses[:, :, :original_action_dim]
         loss_dict["losses_after_forward"] = losses.clone().mean().item()
@@ -764,6 +855,9 @@ class VLAFlowMatching(nn.Module):
         self, images, img_masks, lang_tokens, lang_masks, state, actions, noise=None, time=None
     ) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
+        if self.config.use_drifting_loss:
+            return self._forward_drifting(images, img_masks, lang_tokens, lang_masks, state, actions)
+
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
@@ -798,6 +892,70 @@ class VLAFlowMatching(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses
 
+    def _forward_drifting(self, images, img_masks, lang_tokens, lang_masks, state, actions):
+        """Drifting loss training: single-step generation with kernel-based distribution matching."""
+        B = actions.shape[0]
+        G = self.config.drifting_gen_per_label
+        T_horizon = actions.shape[1]  # chunk_size
+        D = actions.shape[2]          # max_action_dim
+
+        # 1. Encode prefix (images + language + state), done once
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, state=state
+        )
+
+        # 2. Repeat prefix G times: (B, ...) -> (B*G, ...)
+        prefix_embs_rep = prefix_embs.repeat_interleave(G, dim=0)
+        prefix_pad_masks_rep = prefix_pad_masks.repeat_interleave(G, dim=0)
+        prefix_att_masks_rep = prefix_att_masks.repeat_interleave(G, dim=0)
+
+        # 3. Pure noise input, timestep fixed at 0
+        noise = torch.randn(B * G, T_horizon, D, device=actions.device, dtype=actions.dtype)
+        timestep = torch.zeros(B * G, device=actions.device, dtype=torch.float32)
+
+        # 4. Encode suffix (noise + timestep=0)
+        suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(noise, timestep)
+
+        # 5. Concat prefix + suffix, run through VLM + Expert
+        pad_masks = torch.cat([prefix_pad_masks_rep, suffix_pad_masks], dim=1)
+        att_masks = torch.cat([prefix_att_masks_rep, suffix_att_masks], dim=1)
+        att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+        position_ids = torch.cumsum(pad_masks, dim=1) - 1
+
+        (_, suffix_out), _ = self.vlm_with_expert.forward(
+            attention_mask=att_2d_masks,
+            position_ids=position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs_rep, suffix_embs],
+            use_cache=False,
+            fill_kv_cache=False,
+        )
+
+        # 6. Decode to predicted actions
+        suffix_out = suffix_out[:, -self.config.chunk_size :]
+        suffix_out = suffix_out.to(dtype=torch.float32)
+        pred_actions = self.action_out_proj(suffix_out)  # (B*G, T, D)
+        pred_actions = pred_actions.reshape(B, G, T_horizon, D)
+
+        # 7. Compute drift loss
+        R_list = tuple(self.config.drifting_temperatures)
+
+        if self.config.drifting_per_timestep_loss:
+            total_loss = torch.zeros(1, device=actions.device, dtype=actions.dtype)
+            for t in range(T_horizon):
+                gen_t = pred_actions[:, :, t, :]        # (B, G, D)
+                pos_t = actions[:, t, :].unsqueeze(1)   # (B, 1, D)
+                loss_t, _ = drift_loss(gen_t, pos_t, R_list=R_list)
+                total_loss = total_loss + loss_t.mean()
+            loss = total_loss / T_horizon
+        else:
+            gen = pred_actions.reshape(B, G, -1)        # (B, G, T*D)
+            pos = actions.reshape(B, 1, -1)             # (B, 1, T*D)
+            loss_val, _ = drift_loss(gen, pos, R_list=R_list)
+            loss = loss_val.mean()
+
+        return loss
+
     def sample_actions(
         self,
         images,
@@ -819,6 +977,30 @@ class VLAFlowMatching(nn.Module):
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, img_masks, lang_tokens, lang_masks, state=state
         )
+
+        if self.config.use_drifting_loss:
+            # --- Single-step drifting inference ---
+            timestep = torch.zeros(bsize, device=device, dtype=torch.float32)
+            suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(noise, timestep)
+
+            pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
+            att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)
+            att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
+            position_ids = torch.cumsum(pad_masks, dim=1) - 1
+
+            (_, suffix_out), _ = self.vlm_with_expert.forward(
+                attention_mask=att_2d_masks,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, suffix_embs],
+                use_cache=False,
+                fill_kv_cache=False,
+            )
+            suffix_out = suffix_out[:, -self.config.chunk_size :]
+            suffix_out = suffix_out.to(dtype=torch.float32)
+            actions = self.action_out_proj(suffix_out)
+            return actions
+
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         # Compute image and language key value cache
