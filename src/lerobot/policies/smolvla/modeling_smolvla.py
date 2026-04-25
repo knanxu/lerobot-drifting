@@ -71,7 +71,7 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 from lerobot.utils.device_utils import get_safe_dtype
 
 
-# ---- Drifting loss utilities (ported from Isaac-GR00T-drifting-loss) ----
+# ---- Drifting loss utilities (ported from lambertae/drifting, JAX -> PyTorch) ----
 
 def _cdist(x, y, eps=1e-8):
     """Pairwise L2 distance: [B, N, D] x [B, M, D] -> [B, N, M]."""
@@ -84,7 +84,7 @@ def _cdist(x, y, eps=1e-8):
 
 def drift_loss(gen, fixed_pos, fixed_neg=None, weight_gen=None, weight_pos=None,
                weight_neg=None, R_list=(0.02, 0.05, 0.2)):
-    """Drifting loss: kernel-based distribution matching loss.
+    """Force-field based drifting loss (faithful port of lambertae/drifting).
 
     Args:
         gen: [B, C_g, S] generated samples
@@ -119,36 +119,70 @@ def drift_loss(gen, fixed_pos, fixed_neg=None, weight_gen=None, weight_pos=None,
     weight_neg = weight_neg.float()
 
     old_gen = gen.detach()
-    targets = torch.cat([old_gen, fixed_pos, fixed_neg], dim=1)
-    weights_targets = torch.cat([weight_gen, weight_pos, -weight_neg], dim=1)
+    targets = torch.cat([old_gen, fixed_neg, fixed_pos], dim=1)
+    targets_w = torch.cat([weight_gen, weight_neg, weight_pos], dim=1)
 
-    scale = _cdist(targets, targets).mean(dim=(1, 2), keepdim=True).detach().clamp(min=1e-6)
+    with torch.no_grad():
+        info = {}
+        dist = _cdist(old_gen, targets)
+        weighted_dist = dist * targets_w[:, None, :]
+        scale = weighted_dist.mean() / targets_w.mean()
+        info["scale"] = scale
 
-    info = {"scale": scale.squeeze()}
-    total_loss = gen.new_zeros(B)
+        scale_inputs = torch.clamp(scale / (S ** 0.5), min=1e-3)
+        old_gen_scaled = old_gen / scale_inputs
+        targets_scaled = targets / scale_inputs
 
-    for R in R_list:
-        d_gen_target = _cdist(gen, targets) / scale
-        d_target_target = _cdist(targets, targets) / scale
+        dist_normed = dist / torch.clamp(scale, min=1e-3)
 
-        K_gen_target = torch.exp(-d_gen_target / R)
-        K_target_target = torch.exp(-d_target_target / R)
+        mask_val = 100.0
+        diag_mask = torch.eye(C_g, device=gen.device, dtype=gen.dtype)
+        block_mask = F.pad(diag_mask, (0, C_n + C_p))
+        block_mask = block_mask.unsqueeze(0)
+        dist_normed = dist_normed + block_mask * mask_val
 
-        score_gen = (K_gen_target * weights_targets[:, None, :]).sum(dim=2)
-        score_target = (K_target_target * weights_targets[:, None, :]).sum(dim=2)
+        force_across_R = torch.zeros_like(old_gen_scaled)
 
-        w_gen = weight_gen
-        w_target = weights_targets
+        for R in R_list:
+            logits = -dist_normed / R
 
-        gen_term = (score_gen * w_gen).sum(dim=1) / (w_gen.sum(dim=1) + 1e-8)
-        target_term = (score_target * w_target).sum(dim=1) / (w_target.abs().sum(dim=1) + 1e-8)
+            affinity = torch.softmax(logits, dim=-1)
+            aff_transpose = torch.softmax(logits, dim=-2)
+            affinity = torch.sqrt(torch.clamp(affinity * aff_transpose, min=1e-6))
 
-        loss_R = -(gen_term - target_term)
-        info[f"loss_{R}"] = loss_R.detach()
-        total_loss = total_loss + loss_R
+            affinity = affinity * targets_w[:, None, :]
 
-    total_loss = total_loss / len(R_list)
-    return total_loss, info
+            split_idx = C_g + C_n
+            aff_neg = affinity[:, :, :split_idx]
+            aff_pos = affinity[:, :, split_idx:]
+
+            sum_pos = aff_pos.sum(dim=-1, keepdim=True)
+            r_coeff_neg = -aff_neg * sum_pos
+            sum_neg = aff_neg.sum(dim=-1, keepdim=True)
+            r_coeff_pos = aff_pos * sum_neg
+
+            R_coeff = torch.cat([r_coeff_neg, r_coeff_pos], dim=2)
+
+            total_force_R = torch.einsum("biy,byx->bix", R_coeff, targets_scaled)
+
+            total_coeffs = R_coeff.sum(dim=-1)
+            total_force_R = total_force_R - total_coeffs.unsqueeze(-1) * old_gen_scaled
+
+            f_norm_val = (total_force_R ** 2).mean()
+            info[f"loss_{R}"] = f_norm_val
+
+            force_scale = torch.sqrt(torch.clamp(f_norm_val, min=1e-8))
+            force_across_R = force_across_R + total_force_R / force_scale
+
+        goal_scaled = old_gen_scaled + force_across_R
+
+    gen_scaled = gen / scale_inputs.detach()
+    diff = gen_scaled - goal_scaled.detach()
+    loss = (diff ** 2).mean(dim=(-1, -2))
+
+    info = {k: v.mean() for k, v in info.items()}
+
+    return loss, info
 
 
 class ActionSelectKwargs(TypedDict, total=False):
@@ -456,17 +490,20 @@ class SmolVLAPolicy(PreTrainedPolicy):
         actions = self.prepare_action(batch)
         actions_is_pad = batch.get("action_is_pad")
         loss_dict = {}
-        losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
 
         if self.config.use_drifting_loss:
-            # Drifting forward returns a scalar loss directly
-            loss = losses
+            original_action_dim = self.config.action_feature.shape[0]
+            loss = self.model.forward(
+                images, img_masks, lang_tokens, lang_masks, state, actions, noise, time,
+                actions_is_pad=actions_is_pad, original_action_dim=original_action_dim,
+            )
             loss_dict["loss"] = loss.item()
             if reduction == "none":
-                # For RA-BC compatibility, expand to per-sample
                 per_sample_loss = loss.expand(actions.shape[0])
                 return per_sample_loss, loss_dict
             return loss, loss_dict
+
+        losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
 
         original_action_dim = self.config.action_feature.shape[0]
         losses = losses[:, :, :original_action_dim]
@@ -852,11 +889,15 @@ class VLAFlowMatching(nn.Module):
         return embs, pad_masks, att_masks
 
     def forward(
-        self, images, img_masks, lang_tokens, lang_masks, state, actions, noise=None, time=None
+        self, images, img_masks, lang_tokens, lang_masks, state, actions, noise=None, time=None,
+        actions_is_pad=None, original_action_dim=None,
     ) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
         if self.config.use_drifting_loss:
-            return self._forward_drifting(images, img_masks, lang_tokens, lang_masks, state, actions)
+            return self._forward_drifting(
+                images, img_masks, lang_tokens, lang_masks, state, actions,
+                actions_is_pad=actions_is_pad, original_action_dim=original_action_dim,
+            )
 
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
@@ -892,12 +933,18 @@ class VLAFlowMatching(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses
 
-    def _forward_drifting(self, images, img_masks, lang_tokens, lang_masks, state, actions):
-        """Drifting loss training: single-step generation with kernel-based distribution matching."""
+    def _forward_drifting(self, images, img_masks, lang_tokens, lang_masks, state, actions,
+                          actions_is_pad=None, original_action_dim=None):
+        """Drifting loss training: single-step generation with force-field distribution matching."""
         B = actions.shape[0]
         G = self.config.drifting_gen_per_label
         T_horizon = actions.shape[1]  # chunk_size
         D = actions.shape[2]          # max_action_dim
+
+        # Slice to real action dims to avoid drift_loss matching on zero-padding
+        if original_action_dim is not None and original_action_dim < D:
+            actions = actions[:, :, :original_action_dim]
+            D = original_action_dim
 
         # 1. Encode prefix (images + language + state), done once
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
@@ -910,7 +957,8 @@ class VLAFlowMatching(nn.Module):
         prefix_att_masks_rep = prefix_att_masks.repeat_interleave(G, dim=0)
 
         # 3. Pure noise input, timestep fixed at 0
-        noise = torch.randn(B * G, T_horizon, D, device=actions.device, dtype=actions.dtype)
+        noise = torch.randn(B * G, T_horizon, self.config.max_action_dim,
+                            device=actions.device, dtype=actions.dtype)
         timestep = torch.zeros(B * G, device=actions.device, dtype=torch.float32)
 
         # 4. Encode suffix (noise + timestep=0)
@@ -931,10 +979,11 @@ class VLAFlowMatching(nn.Module):
             fill_kv_cache=False,
         )
 
-        # 6. Decode to predicted actions
+        # 6. Decode to predicted actions, slice to real action dims
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
-        pred_actions = self.action_out_proj(suffix_out)  # (B*G, T, D)
+        pred_actions = self.action_out_proj(suffix_out)  # (B*G, T, max_action_dim)
+        pred_actions = pred_actions[:, :, :D]            # (B*G, T, D)
         pred_actions = pred_actions.reshape(B, G, T_horizon, D)
 
         # 7. Compute drift loss
@@ -942,12 +991,21 @@ class VLAFlowMatching(nn.Module):
 
         if self.config.drifting_per_timestep_loss:
             total_loss = torch.zeros(1, device=actions.device, dtype=actions.dtype)
+            n_valid = 0
             for t in range(T_horizon):
-                gen_t = pred_actions[:, :, t, :]        # (B, G, D)
-                pos_t = actions[:, t, :].unsqueeze(1)   # (B, 1, D)
+                if actions_is_pad is not None:
+                    valid = ~actions_is_pad[:, t]  # (B,)
+                    if valid.sum() == 0:
+                        continue
+                    gen_t = pred_actions[valid, :, t, :]        # (B', G, D)
+                    pos_t = actions[valid, t, :].unsqueeze(1)   # (B', 1, D)
+                else:
+                    gen_t = pred_actions[:, :, t, :]        # (B, G, D)
+                    pos_t = actions[:, t, :].unsqueeze(1)   # (B, 1, D)
                 loss_t, _ = drift_loss(gen_t, pos_t, R_list=R_list)
                 total_loss = total_loss + loss_t.mean()
-            loss = total_loss / T_horizon
+                n_valid += 1
+            loss = total_loss / max(n_valid, 1)
         else:
             gen = pred_actions.reshape(B, G, -1)        # (B, G, T*D)
             pos = actions.reshape(B, 1, -1)             # (B, 1, T*D)
